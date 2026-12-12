@@ -1,0 +1,51 @@
+# The landing spike of opencharly/.github#491 (leg 4): does a PASSed pull request whose
+# auto-merge is armed by the org's GitHub App — not by GITHUB_TOKEN — enter the merge queue
+# by itself? Dispatched by hand on one pull request that holds a validator PASS on its head.
+# Every step fails hard; the run's log and the pull request's timeline are the evidence.
+name: arm-spike
+on:
+  workflow_dispatch:
+    inputs:
+      repo: {description: "repository name in the org", required: true, type: string}
+      pr: {description: "pull request number", required: true, type: string}
+      head: {description: "the head the PASS judged (40 hex)", required: true, type: string}
+permissions: {}
+jobs:
+  arm:
+    runs-on: ${{ vars.CI_RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Mint the App token for the one repository
+        id: token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0, node24
+        with:
+          client-id: ${{ secrets.CHARLY_AUTO_MERGE_APP_ID }}
+          private-key: ${{ secrets.CHARLY_AUTO_MERGE_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.repo }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Re-arm auto-merge as the App
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0, node24
+        env:
+          REPO: ${{ inputs.repo }}
+          PR: ${{ inputs.pr }}
+          HEAD: ${{ inputs.head }}
+        with:
+          github-token: ${{ steps.token.outputs.token }}
+          script: |
+            const q = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+              id headRefOid state isInMergeQueue autoMergeRequest{enabledBy{login} mergeMethod enabledAt}}}}`;
+            const read = async () => (await github.graphql(q, {o: context.repo.owner, r: process.env.REPO, n: Number(process.env.PR)})).repository.pullRequest;
+            const before = await read();
+            core.info(`before: ${JSON.stringify(before)}`);
+            if (before.state !== "OPEN") throw new Error(`the pull request is ${before.state}`);
+            if (before.headRefOid !== process.env.HEAD) throw new Error(`head ${before.headRefOid} is not the PASSed ${process.env.HEAD}`);
+            if (before.autoMergeRequest) {
+              await github.graphql(`mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}`, {id: before.id});
+              core.info("disarmed the existing arm");
+            }
+            await github.graphql(`mutation($id:ID!,$h:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,expectedHeadOid:$h}){clientMutationId}}`, {id: before.id, h: process.env.HEAD});
+            const after = await read();
+            core.info(`after: ${JSON.stringify(after)}`);
+            if (after.autoMergeRequest?.enabledBy?.login === undefined) throw new Error("auto-merge is not armed after the mutation");
