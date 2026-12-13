@@ -1,0 +1,25 @@
+# The contract spike of opencharly/.github#491 (leg 2): runs the validator of
+# opencharly/.github's `feat/gate-contract` (7413cc18, copied here as pr-validator-spike.yml)
+# on this repository's own pull request. A description that breaks the contract must fail the
+# `validate` job at `Check the contract (pr-check, before the model)`, post one BLOCK from
+# pr-validator naming each finding by its rule id, and never reach the review engine. No review
+# API key is passed, so the copy cannot call a model.
+name: contract-spike
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions: {}
+jobs:
+  validate:
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      issues: write
+      checks: read
+    uses: ./.github/workflows/pr-validator-spike.yml
+    with:
+      pr-number: ${{ github.event.pull_request.number }}
+    secrets:
+      CHARLY_AUTO_MERGE_APP_ID: ${{ secrets.CHARLY_AUTO_MERGE_APP_ID }}
+      CHARLY_AUTO_MERGE_PRIVATE_KEY: ${{ secrets.CHARLY_AUTO_MERGE_PRIVATE_KEY }}
