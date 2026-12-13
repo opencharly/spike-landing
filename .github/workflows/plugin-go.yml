@@ -1,0 +1,140 @@
+# THE ORG'S GO GATE (reusable via workflow_call) — the ONE test/vet/gofmt pipeline the
+# org's plugin modules call.
+#
+# A repo adopts it by adding one caller job (a `uses:` to this workflow with its module
+# directory) instead of carrying its own checkout/setup-go/gofmt/vet/test steps. The
+# runner, the toolchain source and the cache decision then live here, once: a runner-label
+# change or a Go-toolchain change is one edit in this file, not a sweep over every plugin
+# repository.
+#
+# The module directory is an input because the plugin repos keep their Go module under
+# `candy/<name>/`, while `sdk`/`spec` sit at the repo root.
+name: plugin-go
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Module directory the gate runs in, relative to the repo root.
+        type: string
+        default: "."
+      ref:
+        description: The commit to check; empty is the event's own ref.
+        type: string
+        default: ""
+      run-race:
+        description: Run the unit tests under the race detector as well.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    # The org's self-hosted fleet. `vars.CI_RUNNER_LABEL` is the org's single label
+    # variable, so a fleet rename is one variable change. A FORK PR runs untrusted code and
+    # never lands on the fleet: the runners are long-lived and keep state between jobs, so a
+    # fork's code would execute on them. In a called workflow `github.event` is the caller's.
+    runs-on: ${{ (github.event.pull_request.head.repo.fork == true) && 'ubuntu-latest' || (vars.CI_RUNNER_LABEL || 'opencharly-ubuntu') }}
+    timeout-minutes: 45
+    # The fleet's egress can be refused by proxy.golang.org with a 403 on a cold module cache.
+    # The PIPE form falls through to the module's own VCS on ANY error, where the comma form
+    # stops on every status but 404 and 410. go.sum and the checksum database verify content.
+    env:
+      GOPROXY: https://proxy.golang.org|direct
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, node24
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0, node24
+        with:
+          go-version-file: ${{ inputs.working-directory }}/go.mod
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+          # Explicitly OFF: the default caches a persistent self-hosted runner's whole Go
+          # cache, and the runners keep their module cache warm already
+          # (scripts/setup-go-cache_test.sh).
+          cache: false
+
+      - name: gofmt
+        working-directory: ${{ inputs.working-directory }}
+        run: test -z "$(gofmt -l .)"
+
+      - name: go vet
+        working-directory: ${{ inputs.working-directory }}
+        run: go vet ./...
+
+      # Build every package, not just the ones a test imports: a main package with no
+      # test compiles only here.
+      - name: go build
+        working-directory: ${{ inputs.working-directory }}
+        run: go build ./...
+
+      # -count=1 defeats Go's test cache: a cached PASS from an unchanged package can hide
+      # a failure whose inputs live outside it (the same rule the tools sweep carries).
+      # -json keeps one event per test with its elapsed time. The jq filter rebuilds the log go test
+      # prints without it: build output, the package lines, and the output of each test that failed
+      # or never finished. `shell: bash` runs with pipefail, so a failing suite fails the step
+      # through the pipe.
+      - name: go test
+        id: test
+        working-directory: ${{ inputs.working-directory }}
+        shell: bash
+        run: |
+          go test -json -count=1 ./... | tee "$RUNNER_TEMP/go-test-events.json" | jq -j -n '
+            foreach inputs as $e ({held: {}};
+              .emit = ""
+              | ($e.Package + " " + ($e.Test // "")) as $k
+              | if $e.Action == "build-output" then .emit = $e.Output
+                elif $e.Test then
+                  if $e.Action == "output" then .held[$k] += $e.Output
+                  elif $e.Action == "fail" then .emit = (.held[$k] // "") | del(.held[$k])
+                  elif $e.Action == "pass" or $e.Action == "skip" then del(.held[$k])
+                  else . end
+                elif $e.Action == "output" then (if $e.Output == "PASS\n" then . else .emit = $e.Output end)
+                elif $e.Action == "fail" then
+                  .emit = ([.held | to_entries[] | select(.key | startswith($k)) | .value] | add // "")
+                  | .held |= with_entries(select(.key | startswith($k) | not))
+                else . end;
+              .emit)'
+
+      # The slowest tests go to the job summary and every test's duration to an artifact, for a
+      # passing and a failing suite alike. A step that failed before `go test` leaves no events.
+      - name: slowest tests
+        id: durations
+        if: ${{ !cancelled() && steps.test.outcome != 'skipped' }}
+        shell: bash
+        env:
+          MODULE_DIR: ${{ inputs.working-directory }}
+        run: |
+          durations="$RUNNER_TEMP/go-test-durations.tsv"
+          jq -r 'select(.Test and (.Action == "pass" or .Action == "fail")) | [.Elapsed, .Package, .Test] | @tsv' \
+            "$RUNNER_TEMP/go-test-events.json" | sort -t "$(printf '\t')" -k1,1gr >"$durations"
+          {
+            echo "### Slowest tests in $MODULE_DIR"
+            echo
+            echo '| seconds | package | test |'
+            echo '| ---: | --- | --- |'
+            awk -F '\t' 'NR <= 10 {
+              parts = split($3, part, "|")
+              name = part[1]
+              for (i = 2; i <= parts; i++) name = name "\\|" part[i]
+              print "| " $1 " | " $2 " | " name " |"
+            }' "$durations"
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "artifact=go-test-durations-$(printf '%s' "$MODULE_DIR" | tr -c 'A-Za-z0-9_-' '-')" >>"$GITHUB_OUTPUT"
+
+      - name: upload the test durations
+        if: ${{ !cancelled() && steps.durations.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2, node24
+        with:
+          name: ${{ steps.durations.outputs.artifact }}
+          path: ${{ runner.temp }}/go-test-durations.tsv
+          retention-days: 14
+          overwrite: true
+
+      - name: go test -race
+        if: inputs.run-race
+        working-directory: ${{ inputs.working-directory }}
+        run: go test -race -count=1 ./...

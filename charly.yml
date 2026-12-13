@@ -1,0 +1,3 @@
+discover:
+    - path: candy
+      recursive: true

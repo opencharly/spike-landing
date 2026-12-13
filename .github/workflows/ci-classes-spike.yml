@@ -1,0 +1,25 @@
+
+
+
+
+
+
+name: ci-classes-spike
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions: {}
+jobs:
+  validate:
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      issues: write
+      checks: read
+    uses: ./.github/workflows/pr-validator-spike.yml
+    with:
+      pr-number: ${{ github.event.pull_request.number }}
+    secrets:
+      CHARLY_AUTO_MERGE_APP_ID: ${{ secrets.CHARLY_AUTO_MERGE_APP_ID }}
+      CHARLY_AUTO_MERGE_PRIVATE_KEY: ${{ secrets.CHARLY_AUTO_MERGE_PRIVATE_KEY }}
